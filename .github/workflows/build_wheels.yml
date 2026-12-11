@@ -78,7 +78,7 @@ jobs:
 
           # --- Mac ARM (Modern & CP38 ARM) ---
           # Building CP38 ARM on an ARM runner fixes the 'Repairing wheel' crash
-          - os: macOS-latest
+          - os: macos-15
             name: "Macos ARM pypy"
             build_selector: "pp3*-macosx_arm64"
             macosx_arch: "arm64"
@@ -87,7 +87,7 @@ jobs:
               MACOSX_DEPLOYMENT_TARGET="15.0"
               SETUPTOOLS_USE_DISTUTILS=stdlib
 
-          - os: macos-latest
+          - os: macos-15
             name: "MacOS ARM cpython"
             build_selector: "cp3*-macosx_arm64"
             macosx_arch: "arm64"
