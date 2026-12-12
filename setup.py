@@ -107,6 +107,24 @@ class build_ext_with_cmake(build_ext):
                 else:
                     os.remove(path)
 
+    def git_clone(self, url, dirname, attempts=5):
+        """git clone with retries: GitHub-hosted runners sometimes lose DNS
+        or stall mid-transfer; a stalled transfer (< 1 kB/s for 2 min) is
+        aborted instead of hanging until the 6 h job limit."""
+        for attempt in range(1, attempts + 1):
+            try:
+                self.spawn(["git", "-c", "http.lowSpeedLimit=1000",
+                            "-c", "http.lowSpeedTime=120", "clone", url])
+                return
+            except Exception as err:
+                print(f"git clone {url} failed (attempt {attempt}"
+                      f" of {attempts}): {err}", flush=True)
+                if attempt == attempts:
+                    raise
+                if os.path.isdir(dirname):
+                    shutil.rmtree(dirname, onerror=force_rm)
+                time.sleep(30 * attempt)
+
     def build_with_cmake(self, ext):
         if "win" in ext.name and not "win" in sysconfig.get_platform():
             return 0
@@ -125,7 +143,7 @@ class build_ext_with_cmake(build_ext):
                 shutil.rmtree(ext.name, onerror=force_rm)
                 while os.path.isdir(ext.name):
                    time.sleep(0.1)
-            self.spawn(["git", "clone", sources[ext.name + ".url"]])
+            self.git_clone(sources[ext.name + ".url"], ext.name)
             os.chdir(ext.name)
             tag = sources[ext.name + ".tag"]
             if tag:
