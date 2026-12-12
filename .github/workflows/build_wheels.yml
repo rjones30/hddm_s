@@ -103,7 +103,10 @@ jobs:
       # on Linux the dependency build tree lives on the host (cached between
       # runs) and is mounted into the build container at /depcache
       CIBW_CONTAINER_ENGINE: "docker; create_args: --volume=${{ github.workspace }}-depcache:/depcache"
+      # HDDM_WHEEL only keeps this from being blank (cibuildwheel 4.3.5 crashes
+      # on an all-blank environment string, as the win32 jobs would give)
       CIBW_ENVIRONMENT: >-
+        HDDM_WHEEL=${{ matrix.python }}-${{ matrix.platform }}
         ${{ matrix.env_vars }}
         ${{ startsWith(matrix.python, 'pp') && matrix.env_pypy || '' }}
         ${{ (matrix.python == 'pp39' || matrix.python == 'pp310' || matrix.python == 'pp311') && 'SETUPTOOLS_USE_DISTUTILS=stdlib' || '' }}
