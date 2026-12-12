@@ -27,153 +27,198 @@ jobs:
         path: dist/*.tar.gz
 
   build_wheels:
-    name: Build ${{ matrix.build_selector }} on ${{ matrix.os }}
+    # one job per wheel: every Python version and platform builds in parallel,
+    # and a failed wheel can be re-run on its own
+    name: Build ${{ matrix.python }}-${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false  # Don't cancel all jobs if one fails
-      max-parallel: 8
+      max-parallel: 20  # GitHub's limit for free accounts (5 of them macOS)
       matrix:
+        # newest first; cp38 and cp313t need cibuildwheel 3.x (dropped in 4.0)
+        python: [cp315, cp315t, cp314, cp314t, cp313, cp313t, cp312, cp311,
+                 cp310, cp39, cp38, pp312, pp311, pp310, pp39]
+        platform: [manylinux_x86_64, musllinux_x86_64, win_amd64, win32,
+                   macosx_arm64, macosx_x86_64]
+        exclude:  # no PyPy for musllinux or 32-bit Windows
+          - {python: pp312, platform: musllinux_x86_64}
+          - {python: pp311, platform: musllinux_x86_64}
+          - {python: pp310, platform: musllinux_x86_64}
+          - {python: pp39, platform: musllinux_x86_64}
+          - {python: pp312, platform: win32}
+          - {python: pp311, platform: win32}
+          - {python: pp310, platform: win32}
+          - {python: pp39, platform: win32}
         include:
-          # --- Windows (All versions) ---
-          - os: windows-latest
-            name: "Windows pypy"
-            build_selector: "pp3*"
-            macosx_arch: "auto"
-            env_vars: |
-               LINK=/INCREMENTAL:NO
-               CL="/MP1"
+          - platform: manylinux_x86_64
+            os: ubuntu-latest
+            arch: auto
+            env_vars: ""
+            env_pypy: LDSHARED="gcc -shared" CC="gcc" AR="ar"
 
-          - os: windows-latest
-            name: "Windows AMD64 cpython"
-            build_selector: "cp3*-win_amd64"
-            macosx_arch: "auto"
-            env_vars: |
-               LINK=/INCREMENTAL:NO
-               CL="/MP1"
-
-          - os: windows-latest
-            name: "Windows Intel cpython"
-            build_selector: "cp3*-win32"
-            macosx_arch: "auto"
+          - platform: musllinux_x86_64
+            os: ubuntu-latest
+            arch: auto
             env_vars: ""
 
-          # --- Mac Intel (Legacy Support) ---
-          # We use the new macos-15-intel runner to specifically handle x86_64
-          - os: macos-15-intel
-            name: "MacOS Intel pypy"
-            build_selector: "pp3*-macosx_x86_64"
-            macosx_arch: "x86_64"
-            env_vars: >
-              LDFLAGS="-Wl,-headerpad_max_install_names"
-              MACOSX_DEPLOYMENT_TARGET="15.0"
-              SETUPTOOLS_USE_DISTUTILS=stdlib
+          - platform: win_amd64
+            os: windows-latest
+            arch: auto
+            env_vars: LINK=/INCREMENTAL:NO CL="/MP1"
 
-          - os: macos-15-intel
-            name: "Macos Intel cpython"
-            build_selector: "cp3*-macosx_x86_64"
-            macosx_arch: "x86_64"
-            env_vars: >
-              LDFLAGS="-Wl,-headerpad_max_install_names"
-              MACOSX_DEPLOYMENT_TARGET="15.0"
-
-          # --- Mac ARM (Modern & CP38 ARM) ---
-          # Building CP38 ARM on an ARM runner fixes the 'Repairing wheel' crash
-          - os: macos-15
-            name: "Macos ARM pypy"
-            build_selector: "pp3*-macosx_arm64"
-            macosx_arch: "arm64"
-            env_vars: >
-              LDFLAGS="-Wl,-headerpad_max_install_names"
-              MACOSX_DEPLOYMENT_TARGET="15.0"
-              SETUPTOOLS_USE_DISTUTILS=stdlib
-
-          - os: macos-15
-            name: "MacOS ARM cpython"
-            build_selector: "cp3*-macosx_arm64"
-            macosx_arch: "arm64"
-            env_vars: >
-              LDFLAGS="-Wl,-headerpad_max_install_names"
-              MACOSX_DEPLOYMENT_TARGET="15.0"
-
-          # --- Linux (All versions) ---
-          - os: ubuntu-latest
-            name: "Linux Intel pypy"
-            build_selector: "pp3*"
-            macosx_arch: "auto"
-            env_vars: >
-               SETUPTOOLS_USE_DISTUTILS=stdlib
-               LDSHARED="gcc -shared"
-               CC="gcc"
-               AR="ar"
-
-          - os: ubuntu-latest
-            name: "Linux Intel cpython"
-            build_selector: "cp3*"
-            macosx_arch: "auto"
+          - platform: win32
+            os: windows-latest
+            arch: auto
             env_vars: ""
+
+          # macos-latest is macOS 26, where Homebrew's openssl needs macOS 26
+          - platform: macosx_arm64
+            os: macos-15
+            arch: arm64
+            env_vars: LDFLAGS="-Wl,-headerpad_max_install_names" MACOSX_DEPLOYMENT_TARGET="15.0"
+
+          - platform: macosx_x86_64
+            os: macos-15-intel
+            arch: x86_64
+            env_vars: LDFLAGS="-Wl,-headerpad_max_install_names" MACOSX_DEPLOYMENT_TARGET="15.0"
 
     env:
       ACTIONS_RUNNER_DEBUG: true  # Enable detailed logging
       #ACTIONS_STEP_DEBUG: true  # Even more detailed logging
       #CIBW_BUILD_VERBOSITY: 2
 
+      # cibuildwheel 3.4.1 for cp38 and cp313t, 4.3.5 for everything else
+      CIBW_OLD: ${{ (matrix.python == 'cp38' || matrix.python == 'cp313t') && 'true' || 'false' }}
+      CIBW_BUILD: ${{ matrix.python }}-${{ matrix.platform }}
+      CIBW_ENABLE: ${{ (matrix.python == 'cp38' || matrix.python == 'cp313t') && 'pypy pypy-eol cpython-freethreading' || 'pypy pypy-eol' }}
+      CIBW_BUILD_FRONTEND: pip
+      CIBW_ARCHS_LINUX: x86_64
+      CIBW_ARCHS_WINDOWS: AMD64 x86
+      CIBW_ARCHS_MACOS: ${{ matrix.arch }}
+      # glibc 2.17 wheels, still installable in the CentOS 7 container
+      CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014
+
+      CIBW_BEFORE_BUILD: pip install "setuptools>=38.0"
+
+      # on Linux the dependency build tree lives on the host (cached between
+      # runs) and is mounted into the build container at /depcache
+      CIBW_CONTAINER_ENGINE: "docker; create_args: --volume=${{ github.workspace }}-depcache:/depcache"
+      CIBW_ENVIRONMENT: >-
+        ${{ matrix.env_vars }}
+        ${{ startsWith(matrix.python, 'pp') && matrix.env_pypy || '' }}
+        ${{ (matrix.python == 'pp39' || matrix.python == 'pp310' || matrix.python == 'pp311') && 'SETUPTOOLS_USE_DISTUTILS=stdlib' || '' }}
+        ${{ contains(matrix.platform, 'linux') && 'HDDM_BUILD_ROOT=/depcache' || '' }}
+
+      # My custom repair commands
+      CIBW_REPAIR_WHEEL_COMMAND_LINUX: >
+        export BUILD_ROOT=${HDDM_BUILD_ROOT:-$(pwd)}/build-$(python -c 'import sys, platform; impl = "pp" if "pypy" in platform.python_implementation().lower() else "cp"; ver = "".join(map(str, sys.version_info[:2])); print(f"{impl}{ver}-{platform.machine()}")') &&
+        echo BUILD_ROOT is $BUILD_ROOT &&
+        ls -lR $BUILD_ROOT &&
+        export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$BUILD_ROOT/lib64 &&
+        auditwheel show {wheel} &&
+        auditwheel repair -w {dest_dir} {wheel}
+
+      CIBW_REPAIR_WHEEL_COMMAND_MACOS: >
+        export BUILD_ROOT=$(pwd)/build-$(python -c 'import sys, platform; impl = "pp" if "pypy" in platform.python_implementation().lower() else "cp"; ver = "".join(map(str, sys.version_info[:2])); print(f"{impl}{ver}-{platform.machine()}")') &&
+        echo BUILD_ROOT is $BUILD_ROOT &&
+        ls -lR $BUILD_ROOT &&
+        export LIBRARY_PATH=$BUILD_ROOT/lib &&
+        DYLD_LIBRARY_PATH=$LIBRARY_PATH delocate-wheel --require-archs {delocate_archs} -L "$BUILD_ROOT" -w {dest_dir} -v {wheel}
+
+      # no repair on Windows, as before (cibuildwheel 4 defaults to delvewheel)
+      CIBW_REPAIR_WHEEL_COMMAND_WINDOWS: ""
+
     steps:
       - uses: actions/checkout@v7
 
-      - name: Pre-seed virtualenv (Bypass 429)
+      - name: Pre-seed virtualenv (retry GitHub 429s)
         shell: bash
         run: |
-          if [ "${{ runner.os }}" == "macOS" ]; then
-            DEST="$HOME/Library/Caches/cibuildwheel/virtualenv-20.27.1.pyz"
-          elif [ "${{ runner.os }}" == "Windows" ]; then
-            DEST="$LOCALAPPDATA/pypa/cibuildwheel/Cache/virtualenv-20.27.1.pyz"
-          else
-            DEST="$HOME/.cache/cibuildwheel/virtualenv-20.27.1.pyz"
-          fi
-          mkdir -p "$(dirname "$DEST")"
-          curl -L "https://zeus.phys.uconn.edu/tmp/virtualenv-20.27.1.pyz" -o "$DEST"
+          # the virtualenv version pinned by each cibuildwheel version
+          if [ "$CIBW_OLD" = true ]; then VENV=21.2.0; else VENV=21.14.13; fi
+          case "$RUNNER_OS" in
+            macOS) DEST="$HOME/Library/Caches/cibuildwheel" ;;
+            Windows) DEST="$LOCALAPPDATA/pypa/cibuildwheel/Cache" ;;
+            *) DEST="$HOME/.cache/cibuildwheel" ;;
+          esac
+          mkdir -p "$DEST"
+          curl -fL --retry 8 --retry-all-errors --retry-delay 15 \
+               -o "$DEST/virtualenv-$VENV.pyz" \
+               "https://github.com/pypa/get-virtualenv/releases/download/$VENV/virtualenv.pyz"
           ls -l "$DEST"
 
-      - name: Build wheels
-        id: build-step
-        uses: pypa/cibuildwheel@v2.22.0
-        env:
-          CIBW_BUILD: ${{ matrix.build_selector }}
-          CIBW_SKIP: "*_i686 pp38-*"
-          # Enables latest Python features & PyPy
-          CIBW_ENABLE: "pypy cpython-prerelease cpython-freethreading"
+      - name: Dependency cache key
+        id: depkey
+        shell: bash
+        run: |
+          # Linux builds run in the pinned manylinux/musllinux container; on macOS
+          # the dependencies link Homebrew libraries, so the runner image counts
+          case "$RUNNER_OS" in
+            Linux) image=container ;;
+            macOS) image="$ImageOS-$ImageVersion" ;;
+            *) image="$ImageOS" ;;
+          esac
+          if [ "$CIBW_OLD" = true ]; then cibw=3.4.1; else cibw=4.3.5; fi
+          if key=$(bash .github/scripts/deps_cache_key.sh "$CIBW_BUILD-cibw$cibw-$image"); then
+            echo "key=$key" >> "$GITHUB_OUTPUT"
+            echo "dependency cache key $key"
+          else
+            echo "no dependency cache key (git ls-remote failed): building without cache"
+          fi
+          mkdir -p "$GITHUB_WORKSPACE-depcache"
 
-          CIBW_BEFORE_BUILD: pip install "setuptools>=38.0"
-          
-          # Force macOS to match the runner arch to prevent repair errors
-          CIBW_ARCHS_MACOS: ${{ matrix.macosx_arch }}
+      - name: Restore dependency build
+        id: restore
+        if: steps.depkey.outputs.key != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.os == 'Linux' && format('{0}-depcache', github.workspace) || 'build-*' }}
+          key: ${{ steps.depkey.outputs.key }}
 
-          CIBW_ENVIRONMENT: ${{ matrix.env_vars }}
-
-          # My custom repair commands
-          CIBW_REPAIR_WHEEL_COMMAND_LINUX: >
-            export BUILD_ROOT=$(pwd)/build-$(python -c 'import sys, platform; impl = "pp" if "pypy" in platform.python_implementation().lower() else "cp"; ver = "".join(map(str, sys.version_info[:2])); print(f"{impl}{ver}-{platform.machine()}")') &&
-            echo BUILD_ROOT is $BUILD_ROOT &&
-            ls -lR $BUILD_ROOT &&
-            export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$BUILD_ROOT/lib64 &&
-            auditwheel show {wheel} &&
-            auditwheel repair -w {dest_dir} {wheel}
-
-          CIBW_REPAIR_WHEEL_COMMAND_MACOS: >
-            export BUILD_ROOT=$(pwd)/build-$(python -c 'import sys, platform; impl = "pp" if "pypy" in platform.python_implementation().lower() else "cp"; ver = "".join(map(str, sys.version_info[:2])); print(f"{impl}{ver}-{platform.machine()}")') &&
-            echo BUILD_ROOT is $BUILD_ROOT &&
-            ls -lR $BUILD_ROOT &&
-            export LIBRARY_PATH=$BUILD_ROOT/lib &&
-            DYLD_LIBRARY_PATH=$LIBRARY_PATH delocate-wheel --require-archs {delocate_archs} -L "$BUILD_ROOT" -w {dest_dir} -v {wheel}
+      - name: Build wheels (cibuildwheel 3.4.1)
+        if: env.CIBW_OLD == 'true'
+        uses: pypa/cibuildwheel@v3.4.1
         with:
           package-dir: .
           output-dir: wheelhouse
           config-file: "{package}/pyproject.toml"
 
+      - name: Build wheels (cibuildwheel 4.3.5)
+        if: env.CIBW_OLD != 'true'
+        uses: pypa/cibuildwheel@v4.3.5
+        with:
+          package-dir: .
+          output-dir: wheelhouse
+          config-file: "{package}/pyproject.toml"
+
+      - name: Check dependency build
+        id: depcheck
+        if: ${{ !cancelled() && steps.depkey.outputs.key != '' && steps.restore.outputs.cache-hit != 'true' }}
+        shell: bash
+        run: |
+          # save the dependency build even if the wheel failed later, but only
+          # once every dependency is installed (HDDM is built last)
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE-depcache"
+            root="$GITHUB_WORKSPACE-depcache"
+          else
+            root=.
+          fi
+          if ls "$root"/build-*/.deps/HDDM.done >/dev/null 2>&1; then
+            echo "complete=true" >> "$GITHUB_OUTPUT"
+            du -sh "$root"/build-* || true
+          fi
+
+      - name: Save dependency build
+        if: ${{ !cancelled() && steps.depcheck.outputs.complete == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.os == 'Linux' && format('{0}-depcache', github.workspace) || 'build-*' }}
+          key: ${{ steps.depkey.outputs.key }}
+
       - uses: actions/upload-artifact@v7
         with:
-          # strategy.job-index ensures every matrix runner has a unique upload name
-          name: cibw-wheels-${{ matrix.os }}-${{ strategy.job-index }}
+          name: cibw-wheels-${{ matrix.python }}-${{ matrix.platform }}
           path: ./wheelhouse/*.whl
 
   upload_all:

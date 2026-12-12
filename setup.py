@@ -47,7 +47,10 @@ if "pypy" in platform.python_implementation().lower():
 else:
     python_impl = "cp"
 python_tag = f"{python_impl}{sys.version_info[0]}{sys.version_info[1]}-{platform.machine()}"
-BUILD_ROOT = os.path.join(os.getcwd(), f"build-{python_tag}")
+# HDDM_BUILD_ROOT, if set, relocates the dependency build tree (the CI workflow
+# caches it between runs and, on Linux, mounts it into the build container)
+BUILD_ROOT = os.path.join(os.path.abspath(os.environ.get("HDDM_BUILD_ROOT") or
+                                          os.getcwd()), f"build-{python_tag}")
 
 def force_rm(func, path, _):
     """Platform-independent way to handle read-only files during rmtree."""
@@ -137,23 +140,37 @@ class build_ext_with_cmake(build_ext):
             return 0
         cwd = os.getcwd()
         os.makedirs(BUILD_ROOT, exist_ok=True)
-        if f"{ext.name}.url" in sources:
-            os.chdir(BUILD_ROOT)
-            if os.path.isdir(ext.name):
-                shutil.rmtree(ext.name, onerror=force_rm)
-                while os.path.isdir(ext.name):
-                   time.sleep(0.1)
-            self.git_clone(sources[ext.name + ".url"], ext.name)
-            os.chdir(ext.name)
-            tag = sources[ext.name + ".tag"]
-            if tag:
-                self.spawn(["git", "checkout", tag])
-            os.chdir(cwd)
-        else:
+        if f"{ext.name}.url" not in sources:
             return 0
-            raise Exception("missing sources",
-                            f"no package sources specified for {ext.name}")
-        
+        stamp = os.path.join(BUILD_ROOT, ".deps", f"{ext.name}.done")
+        source = f"{sources[ext.name + '.url']} {sources[ext.name + '.tag']}".strip()
+        if os.path.exists(stamp) and open(stamp).read().strip() == source:
+            print(f"NOTICE - reusing {ext.name} already installed in {BUILD_ROOT}")
+        else:
+            self.build_and_install(ext, cwd)
+            if not self.dry_run:
+                os.makedirs(os.path.dirname(stamp), exist_ok=True)
+                with open(stamp, "w") as f:
+                    f.write(source + "\n")
+        os.chdir(cwd)
+        print("build target architecture is", sysconfig.get_platform())
+        if ext.name == "HDDM": # finish construction of the hddm module
+            self.finish_hddm_module(cwd)
+
+    def build_and_install(self, ext, cwd):
+        """clone, configure, build and install one dependency into BUILD_ROOT"""
+        os.chdir(BUILD_ROOT)
+        if os.path.isdir(ext.name):
+            shutil.rmtree(ext.name, onerror=force_rm)
+            while os.path.isdir(ext.name):
+               time.sleep(0.1)
+        self.git_clone(sources[ext.name + ".url"], ext.name)
+        os.chdir(ext.name)
+        tag = sources[ext.name + ".tag"]
+        if tag:
+            self.spawn(["git", "checkout", tag])
+        os.chdir(cwd)
+
         cmake_config = "Debug" if self.debug else "Release"
         build_args = ["--config", cmake_config]
         if shutil.which("cmake"):
@@ -230,44 +247,45 @@ class build_ext_with_cmake(build_ext):
                   shutil.copy2(arlib, re.sub(r"_static\.a$", ".a", arlib))
                else:
                   shutil.copy2(arlib, re.sub(r"\.a$", "_static.a", arlib))
-            shutil.rmtree(ext.name, ignore_errors=True)
+            shutil.rmtree(os.path.join(BUILD_ROOT, ext.name), ignore_errors=True)
             shutil.rmtree(build_temp, ignore_errors=True)
         os.chdir(cwd)
-        print("build target architecture is", sysconfig.get_platform())
-        if ext.name == "HDDM": # finish construction of the hddm module
-            if "win" in sysconfig.get_platform():
-                if "PATH" in os.environ:
-                    os.environ["PATH"] += f";{BUILD_ROOT}/bin"
-                else:
-                    os.environ["PATH"] = f"{BUILD_ROOT}/bin"
+
+    def finish_hddm_module(self, cwd):
+        """generate the hddm module sources from the templates with the HDDM tools"""
+        if "win" in sysconfig.get_platform():
+            if "PATH" in os.environ:
+                os.environ["PATH"] += f";{BUILD_ROOT}/bin"
             else:
-                if "PATH" in os.environ:
-                    os.environ["PATH"] += f":{BUILD_ROOT}/bin"
+                os.environ["PATH"] = f"{BUILD_ROOT}/bin"
+        else:
+            if "PATH" in os.environ:
+                os.environ["PATH"] += f":{BUILD_ROOT}/bin"
+            else:
+                os.environ["PATH"] = f"{BUILD_ROOT}/bin"
+        for lib in glob.glob(f"{BUILD_ROOT}/lib*"):
+            for ldpath in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"]:
+                if ldpath in os.environ:
+                    os.environ[ldpath] += f"{os.pathsep}{cwd}/{lib}"
                 else:
-                    os.environ["PATH"] = f"{BUILD_ROOT}/bin"
-            for lib in glob.glob(f"{BUILD_ROOT}/lib*"):
-                for ldpath in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"]:
-                    if ldpath in os.environ:
-                        os.environ[ldpath] += f"{os.pathsep}{cwd}/{lib}"
-                    else:
-                        os.environ[ldpath] = f"{cwd}/{lib}"
-            #os.environ["DYLD_PRINT_LIBRARIES"] = "1"
-            #os.environ["DYLD_PRINT_LIBRARIES_POST_LAUNCH"] = "1"
-            #os.environ["DYLD_PRINT_RPATHS"] = "1"
-            for module in templates:
-                for model in templates[module]:
-                    model_dir = os.path.dirname(model)
-                    model_name = os.path.basename(model)
-                    if model_dir:
-                        os.chdir(model_dir)
-                    self.spawn(["hddm-cpp", model_name])
-                    self.spawn(["hddm-py", model_name])
-                    modname = module.split('.')[-1]
-                    shutil.copy2(f"py{modname}.cpy", f"py{modname}.cpp")
-                    generated_helper = f"setup_{modname}.py"
-                    if os.path.exists(generated_helper):
-                        os.remove(generated_helper)
-                    os.chdir(cwd)
+                    os.environ[ldpath] = f"{cwd}/{lib}"
+        #os.environ["DYLD_PRINT_LIBRARIES"] = "1"
+        #os.environ["DYLD_PRINT_LIBRARIES_POST_LAUNCH"] = "1"
+        #os.environ["DYLD_PRINT_RPATHS"] = "1"
+        for module in templates:
+            for model in templates[module]:
+                model_dir = os.path.dirname(model)
+                model_name = os.path.basename(model)
+                if model_dir:
+                    os.chdir(model_dir)
+                self.spawn(["hddm-cpp", model_name])
+                self.spawn(["hddm-py", model_name])
+                modname = module.split('.')[-1]
+                shutil.copy2(f"py{modname}.cpy", f"py{modname}.cpp")
+                generated_helper = f"setup_{modname}.py"
+                if os.path.exists(generated_helper):
+                    os.remove(generated_helper)
+                os.chdir(cwd)
 
 
 with open("README.md", "r") as fh:
