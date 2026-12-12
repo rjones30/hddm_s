@@ -95,8 +95,10 @@ jobs:
       CIBW_ARCHS_LINUX: x86_64
       CIBW_ARCHS_WINDOWS: AMD64 x86
       CIBW_ARCHS_MACOS: ${{ matrix.arch }}
-      # glibc 2.17 wheels, still installable in the CentOS 7 container
-      CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014
+      # glibc 2.17 wheels, still installable in the CentOS 7 container; PyPy 3.11 and
+      # 3.12 are not in that frozen image, so those two get glibc 2.28 (Alma 8 and up)
+      # (cibuildwheel 4 takes the PyPy image from this same setting)
+      CIBW_MANYLINUX_X86_64_IMAGE: ${{ (matrix.python == 'pp311' || matrix.python == 'pp312') && 'manylinux_2_28' || 'manylinux2014' }}
 
       CIBW_BEFORE_BUILD: pip install "setuptools>=38.0"
 
