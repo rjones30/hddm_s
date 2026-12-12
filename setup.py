@@ -47,10 +47,69 @@ if "pypy" in platform.python_implementation().lower():
 else:
     python_impl = "cp"
 python_tag = f"{python_impl}{sys.version_info[0]}{sys.version_info[1]}-{platform.machine()}"
-# HDDM_BUILD_ROOT, if set, relocates the dependency build tree (the CI workflow
-# caches it between runs and, on Linux, mounts it into the build container)
-BUILD_ROOT = os.path.join(os.path.abspath(os.environ.get("HDDM_BUILD_ROOT") or
-                                          os.getcwd()), f"build-{python_tag}")
+
+# The dependencies are installed into BUILD_ROOT: by default build-<python tag>/
+# in the current directory. With HDDM_BUILD_ROOT set (as the CI workflow does),
+# BUILD_ROOT is HDDM_BUILD_ROOT/build, the same path for every Python version, and
+# two reusable layers are kept next to it, which the workflow caches:
+#   HDDM_BUILD_ROOT/shared        copy of BUILD_ROOT made just before xrootd is
+#                                 built: all the Python-independent dependencies
+#   HDDM_BUILD_ROOT/xrootd-<tag>  the files that the xrootd install added, per
+#                                 Python version (they include the pyxrootd
+#                                 bindings that are shipped in the wheel)
+# A layer is copied into BUILD_ROOT when it matches the current sources. Since
+# the path is the same, absolute paths inside the installed files stay valid.
+# HDDM is always rebuilt.
+PER_VERSION_DEPS = ("xrootd", "HDDM")
+LAYER_ROOT = os.environ.get("HDDM_BUILD_ROOT")
+if LAYER_ROOT:
+    LAYER_ROOT = os.path.abspath(LAYER_ROOT)
+    BUILD_ROOT = os.path.join(LAYER_ROOT, "build")
+    SHARED_LAYER = os.path.join(LAYER_ROOT, "shared")
+    XROOTD_LAYER = os.path.join(LAYER_ROOT, f"xrootd-{python_tag}")
+else:
+    BUILD_ROOT = os.path.join(os.getcwd(), f"build-{python_tag}")
+    SHARED_LAYER = XROOTD_LAYER = None
+
+def source_of(name):
+    """the url and tag a dependency is built from, as recorded in its stamp"""
+    source = f"{sources[name + '.url']} {sources[name + '.tag']}".strip()
+    if name in PER_VERSION_DEPS:
+        source += f" {python_tag}"
+    return source
+
+def shared_marker():
+    """identifies the Python-independent layer: platform and sources"""
+    names = sorted(k[:-4] for k in sources if k.endswith(".url")
+                   and k[:-4] not in PER_VERSION_DEPS)
+    return "\n".join([sysconfig.get_platform()] + [source_of(n) for n in names])
+
+def xrootd_marker():
+    """identifies the xrootd layer: the shared layer, xrootd and Python"""
+    return shared_marker() + "\n" + source_of("xrootd")
+
+def file_states(root):
+    """size and modification time of every file (or link) below root"""
+    states = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in filenames + [d for d in dirnames
+                                 if os.path.islink(os.path.join(dirpath, d))]:
+            path = os.path.join(dirpath, name)
+            st = os.lstat(path)
+            states[os.path.relpath(path, root)] = (st.st_size, st.st_mtime_ns)
+    return states
+
+def copy_tree(src, dst):
+    """copy src into dst, keeping symbolic links and modification times"""
+    shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
+
+def read_marker(path):
+    return open(path).read() if os.path.exists(path) else None
+
+def write_marker(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
 
 def force_rm(func, path, _):
     """Platform-independent way to handle read-only files during rmtree."""
@@ -68,7 +127,11 @@ class build_ext_with_cmake(build_ext):
     def run(self):
         build_extension_solibs = []
         cwd = os.getcwd()
+        if LAYER_ROOT:
+            self.restore_layers()
         for ext in self.extensions:
+            if LAYER_ROOT and ext.name in PER_VERSION_DEPS:
+                self.save_shared_layer()
             print(f"NOTICE - building {ext.name} in {BUILD_ROOT}")
             self.build_with_cmake(ext)
             if "xrootd" in ext.name:
@@ -110,6 +173,48 @@ class build_ext_with_cmake(build_ext):
                 else:
                     os.remove(path)
 
+    def restore_layers(self):
+        """start BUILD_ROOT from the cached layers that match the sources"""
+        tagfile = os.path.join(LAYER_ROOT, "build.python-tag")
+        if read_marker(tagfile) != python_tag and os.path.isdir(BUILD_ROOT):
+            shutil.rmtree(BUILD_ROOT, onerror=force_rm)   # one Python at a time
+        os.makedirs(BUILD_ROOT, exist_ok=True)
+        write_marker(tagfile, python_tag)
+        marker = os.path.join(".deps", "shared.layer")
+        if (read_marker(os.path.join(BUILD_ROOT, marker)) != shared_marker() and
+            read_marker(os.path.join(SHARED_LAYER, marker)) == shared_marker()):
+            print(f"NOTICE - restoring the shared dependencies from {SHARED_LAYER}")
+            copy_tree(SHARED_LAYER, BUILD_ROOT)
+        marker = os.path.join(".deps", "xrootd.layer")
+        if (read_marker(os.path.join(BUILD_ROOT, marker)) != xrootd_marker() and
+            read_marker(os.path.join(XROOTD_LAYER, marker)) == xrootd_marker()):
+            print(f"NOTICE - restoring xrootd from {XROOTD_LAYER}")
+            copy_tree(XROOTD_LAYER, BUILD_ROOT)
+
+    def save_shared_layer(self):
+        """copy the Python-independent dependencies out of BUILD_ROOT, once"""
+        marker = os.path.join(".deps", "shared.layer")
+        if (self.dry_run or
+            read_marker(os.path.join(BUILD_ROOT, marker)) == shared_marker()):
+            return
+        write_marker(os.path.join(BUILD_ROOT, marker), shared_marker())
+        print(f"NOTICE - saving the shared dependencies to {SHARED_LAYER}")
+        shutil.rmtree(SHARED_LAYER, ignore_errors=True)
+        copy_tree(BUILD_ROOT, SHARED_LAYER)
+
+    def save_xrootd_layer(self, before):
+        """copy the files that the xrootd install added or changed"""
+        marker = os.path.join(".deps", "xrootd.layer")
+        write_marker(os.path.join(BUILD_ROOT, marker), xrootd_marker())
+        print(f"NOTICE - saving the xrootd install to {XROOTD_LAYER}")
+        shutil.rmtree(XROOTD_LAYER, ignore_errors=True)
+        for rel, state in file_states(BUILD_ROOT).items():
+            if before.get(rel) != state:
+                dst = os.path.join(XROOTD_LAYER, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(os.path.join(BUILD_ROOT, rel), dst,
+                             follow_symlinks=False)
+
     def git_clone(self, url, dirname, attempts=5):
         """git clone with retries: GitHub-hosted runners sometimes lose DNS
         or stall mid-transfer; a stalled transfer (< 1 kB/s for 2 min) is
@@ -143,15 +248,17 @@ class build_ext_with_cmake(build_ext):
         if f"{ext.name}.url" not in sources:
             return 0
         stamp = os.path.join(BUILD_ROOT, ".deps", f"{ext.name}.done")
-        source = f"{sources[ext.name + '.url']} {sources[ext.name + '.tag']}".strip()
-        if os.path.exists(stamp) and open(stamp).read().strip() == source:
+        source = source_of(ext.name)
+        if ext.name != "HDDM" and read_marker(stamp) == source + "\n":
             print(f"NOTICE - reusing {ext.name} already installed in {BUILD_ROOT}")
         else:
+            layer = LAYER_ROOT and ext.name == "xrootd"
+            before = file_states(BUILD_ROOT) if layer else None
             self.build_and_install(ext, cwd)
             if not self.dry_run:
-                os.makedirs(os.path.dirname(stamp), exist_ok=True)
-                with open(stamp, "w") as f:
-                    f.write(source + "\n")
+                write_marker(stamp, source + "\n")
+                if layer:
+                    self.save_xrootd_layer(before)
         os.chdir(cwd)
         print("build target architecture is", sysconfig.get_platform())
         if ext.name == "HDDM": # finish construction of the hddm module

@@ -85,7 +85,8 @@ jobs:
     env:
       ACTIONS_RUNNER_DEBUG: true  # Enable detailed logging
       #ACTIONS_STEP_DEBUG: true  # Even more detailed logging
-      #CIBW_BUILD_VERBOSITY: 2
+      # cibuildwheel 3 hides the build output unless asked (4 shows it anyway)
+      CIBW_BUILD_VERBOSITY: ${{ (matrix.python == 'cp38' || matrix.python == 'cp313t') && '1' || '0' }}
 
       # cibuildwheel 3.4.1 for cp38 and cp313t, 4.3.5 for everything else
       CIBW_OLD: ${{ (matrix.python == 'cp38' || matrix.python == 'cp313t') && 'true' || 'false' }}
@@ -102,8 +103,9 @@ jobs:
 
       CIBW_BEFORE_BUILD: pip install "setuptools>=38.0"
 
-      # on Linux the dependency build tree lives on the host (cached between
-      # runs) and is mounted into the build container at /depcache
+      # the dependency build and its cached layers (setup.py, HDDM_BUILD_ROOT) live
+      # in depcache/ in the project, or on Linux in a host directory mounted into
+      # the build container as /depcache
       CIBW_CONTAINER_ENGINE: "docker; create_args: --volume=${{ github.workspace }}-depcache:/depcache"
       # HDDM_WHEEL only keeps this from being blank (cibuildwheel 4.3.5 crashes
       # on an all-blank environment string, as the win32 jobs would give)
@@ -112,11 +114,11 @@ jobs:
         ${{ matrix.env_vars }}
         ${{ startsWith(matrix.python, 'pp') && matrix.env_pypy || '' }}
         ${{ (matrix.python == 'pp39' || matrix.python == 'pp310' || matrix.python == 'pp311') && 'SETUPTOOLS_USE_DISTUTILS=stdlib' || '' }}
-        ${{ contains(matrix.platform, 'linux') && 'HDDM_BUILD_ROOT=/depcache' || '' }}
+        ${{ contains(matrix.platform, 'linux') && 'HDDM_BUILD_ROOT=/depcache' || 'HDDM_BUILD_ROOT=depcache' }}
 
       # My custom repair commands
       CIBW_REPAIR_WHEEL_COMMAND_LINUX: >
-        export BUILD_ROOT=${HDDM_BUILD_ROOT:-$(pwd)}/build-$(python -c 'import sys, platform; impl = "pp" if "pypy" in platform.python_implementation().lower() else "cp"; ver = "".join(map(str, sys.version_info[:2])); print(f"{impl}{ver}-{platform.machine()}")') &&
+        export BUILD_ROOT=$HDDM_BUILD_ROOT/build &&
         echo BUILD_ROOT is $BUILD_ROOT &&
         ls -lR $BUILD_ROOT &&
         export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$BUILD_ROOT/lib64 &&
@@ -124,7 +126,7 @@ jobs:
         auditwheel repair -w {dest_dir} {wheel}
 
       CIBW_REPAIR_WHEEL_COMMAND_MACOS: >
-        export BUILD_ROOT=$(pwd)/build-$(python -c 'import sys, platform; impl = "pp" if "pypy" in platform.python_implementation().lower() else "cp"; ver = "".join(map(str, sys.version_info[:2])); print(f"{impl}{ver}-{platform.machine()}")') &&
+        export BUILD_ROOT=$(pwd)/$HDDM_BUILD_ROOT/build &&
         echo BUILD_ROOT is $BUILD_ROOT &&
         ls -lR $BUILD_ROOT &&
         export LIBRARY_PATH=$BUILD_ROOT/lib &&
@@ -152,33 +154,61 @@ jobs:
                "https://github.com/pypa/get-virtualenv/releases/download/$VENV/virtualenv.pyz"
           ls -l "$DEST"
 
-      - name: Dependency cache key
+      - name: Dependency cache keys
         id: depkey
         shell: bash
         run: |
-          # Linux builds run in the pinned manylinux/musllinux container; on macOS
-          # the dependencies link Homebrew libraries, so the runner image counts
-          case "$RUNNER_OS" in
-            Linux) image=container ;;
-            macOS) image="$ImageOS-$ImageVersion" ;;
+          # two cached layers (see setup.py): the Python-independent dependencies,
+          # shared by every Python version of a platform and build environment,
+          # and xrootd per Python version (not built on Windows). HDDM is always
+          # rebuilt. Linux builds run in the pinned manylinux/musllinux container;
+          # on macOS the dependencies link Homebrew libraries, so the runner image
+          # counts.
+          case "$CIBW_BUILD" in
+            *-manylinux*) image=$CIBW_MANYLINUX_X86_64_IMAGE ;;
+            *-musllinux*) image=musllinux ;;
+            *-macosx*) image="$ImageOS-$ImageVersion" ;;
             *) image="$ImageOS" ;;
           esac
           if [ "$CIBW_OLD" = true ]; then cibw=3.4.1; else cibw=4.3.5; fi
-          if key=$(bash .github/scripts/deps_cache_key.sh "$CIBW_BUILD-cibw$cibw-$image"); then
-            echo "key=$key" >> "$GITHUB_OUTPUT"
-            echo "dependency cache key $key"
+          platform=${CIBW_BUILD#*-}
+          if shared=$(bash .github/scripts/deps_cache_key.sh \
+                "shared-$platform-cibw$cibw-$image" zlib bzip2 xerces-c hdf5 \
+                pthread-win32 libuuid libxml2 cpr); then
+            echo "shared=$shared" >> "$GITHUB_OUTPUT"
+            echo "shared layer key $shared"
+            if [ "$RUNNER_OS" != Windows ] &&
+               xrootd=$(bash .github/scripts/deps_cache_key.sh \
+                 "xrootd-${CIBW_BUILD%%-*}-$shared" xrootd); then
+              echo "xrootd=$xrootd" >> "$GITHUB_OUTPUT"
+              echo "xrootd layer key $xrootd"
+            fi
           else
-            echo "no dependency cache key (git ls-remote failed): building without cache"
+            echo "no cache keys (git ls-remote failed): building without cache"
           fi
-          mkdir -p "$GITHUB_WORKSPACE-depcache"
+          if [ "$RUNNER_OS" = Linux ]; then
+            root="$GITHUB_WORKSPACE-depcache"
+          else
+            root=depcache
+          fi
+          mkdir -p "$root"
+          echo "root=$root" >> "$GITHUB_OUTPUT"
 
-      - name: Restore dependency build
-        id: restore
-        if: steps.depkey.outputs.key != ''
+      - name: Restore shared dependencies
+        id: restore_shared
+        if: steps.depkey.outputs.shared != ''
         uses: actions/cache/restore@v6
         with:
-          path: ${{ runner.os == 'Linux' && format('{0}-depcache', github.workspace) || 'build-*' }}
-          key: ${{ steps.depkey.outputs.key }}
+          path: ${{ steps.depkey.outputs.root }}/shared
+          key: ${{ steps.depkey.outputs.shared }}
+
+      - name: Restore xrootd
+        id: restore_xrootd
+        if: steps.depkey.outputs.xrootd != ''
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.depkey.outputs.root }}/xrootd-*
+          key: ${{ steps.depkey.outputs.xrootd }}
 
       - name: Build wheels (cibuildwheel 3.4.1)
         if: env.CIBW_OLD == 'true'
@@ -196,30 +226,38 @@ jobs:
           output-dir: wheelhouse
           config-file: "{package}/pyproject.toml"
 
-      - name: Check dependency build
+      - name: Check dependency layers
         id: depcheck
-        if: ${{ !cancelled() && steps.depkey.outputs.key != '' && steps.restore.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && steps.depkey.outputs.shared != '' }}
         shell: bash
         run: |
-          # save the dependency build even if the wheel failed later, but only
-          # once every dependency is installed (HDDM is built last)
+          # a layer is saved, even if the wheel failed later, once setup.py has
+          # completed it (it writes the .layer marker last)
+          root=${{ steps.depkey.outputs.root }}
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE-depcache"
-            root="$GITHUB_WORKSPACE-depcache"
-          else
-            root=.
+            sudo chown -R "$(id -u):$(id -g)" "$root"
           fi
-          if ls "$root"/build-*/.deps/HDDM.done >/dev/null 2>&1; then
-            echo "complete=true" >> "$GITHUB_OUTPUT"
-            du -sh "$root"/build-* || true
+          if [ -f "$root/shared/.deps/shared.layer" ]; then
+            echo "shared=true" >> "$GITHUB_OUTPUT"
           fi
+          if ls "$root"/xrootd-*/.deps/xrootd.layer >/dev/null 2>&1; then
+            echo "xrootd=true" >> "$GITHUB_OUTPUT"
+          fi
+          du -sh "$root"/* || true
 
-      - name: Save dependency build
-        if: ${{ !cancelled() && steps.depcheck.outputs.complete == 'true' }}
+      - name: Save shared dependencies
+        if: ${{ !cancelled() && steps.depcheck.outputs.shared == 'true' && steps.restore_shared.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
-          path: ${{ runner.os == 'Linux' && format('{0}-depcache', github.workspace) || 'build-*' }}
-          key: ${{ steps.depkey.outputs.key }}
+          path: ${{ steps.depkey.outputs.root }}/shared
+          key: ${{ steps.depkey.outputs.shared }}
+
+      - name: Save xrootd
+        if: ${{ !cancelled() && steps.depcheck.outputs.xrootd == 'true' && steps.depkey.outputs.xrootd != '' && steps.restore_xrootd.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.depkey.outputs.root }}/xrootd-*
+          key: ${{ steps.depkey.outputs.xrootd }}
 
       - uses: actions/upload-artifact@v7
         with:
