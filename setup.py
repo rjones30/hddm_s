@@ -39,7 +39,7 @@ sources = {
   "xrootd.url": "https://github.com/xrootd/xrootd.git",
   "xrootd.tag": "v5.9.1",
   "HDDM.url": "https://github.com/rjones30/HDDM.git",
-  "HDDM.tag": "main",
+  "HDDM.tag": "1196b00566fa126d79a51053e7f04a718ed48d52",
 }
 
 if "pypy" in platform.python_implementation().lower():
